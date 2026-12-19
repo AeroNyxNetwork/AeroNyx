@@ -8,6 +8,14 @@ use super::*;
 
 const KEEPALIVE_PROBE_INTERVAL_SECS: u64 = 60;
 const KEEPALIVE_ACK_TIMEOUT_SECS: u64 = 90;
+/// Bounded concurrency for ClientHello admission (voucher HTTP + handshake crypto)
+/// spawned off the UDP data-plane receive loop so slow issuer refreshes or bursts
+/// cannot stall active VPN packet forwarding.
+const MAX_CONCURRENT_HANDSHAKES: usize = 64;
+/// Bounded concurrency for MemChain / ChatRelay control messages spawned off the
+/// UDP data-plane receive loop so peer HTTP relays or SQLite/AOF writes cannot
+/// blackhole active VPN tunnels.
+const MAX_CONCURRENT_MEMCHAIN_TASKS: usize = 64;
 /// Closed, privacy-safe reason vocabulary for handshake admission failures.
 ///
 /// [V2-HANDSHAKE-LOG-PRIVACY 2026-09-20 by Codex] The UDP dispatcher must not
@@ -112,6 +120,9 @@ impl Server {
             let mut buf = vec![0u8; 65535];
             let crypto = DefaultTransportCrypto::new();
             let handshake_limiter = crate::services::HandshakeLimiter::production();
+            let handshake_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+            let memchain_slots =
+                Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_MEMCHAIN_TASKS));
             let mut consecutive_receive_failures = 0u32;
 
             loop {
@@ -133,63 +144,97 @@ impl Server {
                                         if !handshake_limiter.allow(source.addr.ip()) {
                                             continue;
                                         }
-                                        let extension = if data.len() > CLIENT_HELLO_SIZE {
-                                            data[CLIENT_HELLO_SIZE..].to_vec()
-                                        } else {
-                                            Vec::new()
-                                        };
-                                        let verifier = Arc::clone(&voucher_verifier);
-                                        if !verifier.accept_client_hello_extension(extension.clone()).await {
-                                            // [V2-HANDSHAKE-LOG-PRIVACY 2026-09-20 by Codex]
-                                            // Voucher failure is part of the same v1/v2 admission
-                                            // boundary and must not expose the source endpoint.
-                                            log_handshake_rejection_class(
-                                                HandshakeRejectionClass::Authentication,
-                                                sessions.count(),
+                                        let Ok(permit) =
+                                            Arc::clone(&handshake_slots).try_acquire_owned()
+                                        else {
+                                            warn!(
+                                                max_concurrent = MAX_CONCURRENT_HANDSHAKES,
+                                                "[HANDSHAKE] Concurrency limit reached; dropping ClientHello"
                                             );
                                             continue;
-                                        }
+                                        };
+                                        let datagram = data.to_vec();
+                                        let source_addr = source.addr;
+                                        let shutdown_flag = Arc::clone(&shutdown);
+                                        let verifier = Arc::clone(&voucher_verifier);
+                                        let handshake = Arc::clone(&handshake);
+                                        let sessions = Arc::clone(&sessions);
+                                        let routing = Arc::clone(&routing);
+                                        let session_events = session_events.clone();
+                                        let chat_relay = chat_relay.clone();
+                                        let traffic_tracker = Arc::clone(&traffic_tracker);
+                                        let udp_reply = Arc::clone(&udp_reply);
+                                        tokio::spawn(async move {
+                                            let _permit = permit;
+                                            let extension = if datagram.len() > CLIENT_HELLO_SIZE {
+                                                datagram[CLIENT_HELLO_SIZE..].to_vec()
+                                            } else {
+                                                Vec::new()
+                                            };
+                                            if !verifier
+                                                .accept_client_hello_extension(extension.clone())
+                                                .await
+                                            {
+                                                // [V2-HANDSHAKE-LOG-PRIVACY 2026-09-20 by Codex]
+                                                // Voucher failure is part of the same v1/v2 admission
+                                                // boundary and must not expose the source endpoint.
+                                                log_handshake_rejection_class(
+                                                    HandshakeRejectionClass::Authentication,
+                                                    sessions.count(),
+                                                );
+                                                return;
+                                            }
+                                            if shutdown_flag.load(Ordering::SeqCst) {
+                                                return;
+                                            }
 
-                                        if let Ok(hello) = decode_client_hello(data) {
-                                            match handshake.process(&hello, &extension, source.addr) {
-                                                Ok(result) => {
-                                                    // [PROTOCOL-V2-ADMISSION-HOTFIX 2026-09-13 by Codex]
-                                                    // The handshake service returns evictions only
-                                                    // after authenticating the claimed identity and
-                                                    // atomically admitting its replacement session.
-                                                    for termination in
-                                                        result.session.take_admission_evictions()
-                                                    {
-                                                        Self::finalize_session_termination(
-                                                            termination,
-                                                            &routing,
-                                                            &session_events,
-                                                            chat_relay.as_deref(),
-                                                            &traffic_tracker,
+                                            if let Ok(hello) = decode_client_hello(&datagram) {
+                                                match handshake.process(&hello, &extension, source_addr)
+                                                {
+                                                    Ok(result) => {
+                                                        // [PROTOCOL-V2-ADMISSION-HOTFIX 2026-09-13 by Codex]
+                                                        // The handshake service returns evictions only
+                                                        // after authenticating the claimed identity and
+                                                        // atomically admitting its replacement session.
+                                                        for termination in
+                                                            result.session.take_admission_evictions()
+                                                        {
+                                                            Self::finalize_session_termination(
+                                                                termination,
+                                                                &routing,
+                                                                &session_events,
+                                                                chat_relay.as_deref(),
+                                                                &traffic_tracker,
+                                                            );
+                                                        }
+                                                        let sid =
+                                                            BASE64.encode(&result.response.session_id);
+                                                        let wallet_hex = hex::encode(
+                                                            result.session.client_public_key.to_bytes(),
+                                                        );
+                                                        session_events.session_created(
+                                                            &sid,
+                                                            Some(wallet_hex),
+                                                            Some(result.session.virtual_ip.to_string()),
+                                                        );
+                                                        let resp =
+                                                            encode_server_hello(&result.response);
+                                                        let _ =
+                                                            udp_reply.send(&resp, &source_addr).await;
+                                                    }
+                                                    Err(error) => {
+                                                        // [V2-HANDSHAKE-LOG-PRIVACY 2026-09-20 by Codex]
+                                                        // Do not reintroduce the peer endpoint or raw
+                                                        // typed error after the service has rejected a
+                                                        // v1/v2 handshake.
+                                                        log_handshake_rejection(
+                                                            &error,
+                                                            sessions.count(),
                                                         );
                                                     }
-                                                    let sid        = BASE64.encode(&result.response.session_id);
-                                                    let wallet_hex = hex::encode(result.session.client_public_key.to_bytes());
-                                                    session_events.session_created(
-                                                        &sid,
-                                                        Some(wallet_hex),
-                                                        Some(result.session.virtual_ip.to_string()),
-                                                    );
-                                                    let resp = encode_server_hello(&result.response);
-                                                    let _ = udp.send(&resp, &source.addr).await;
-                                                }
-                                                Err(error) => {
-                                                    // [V2-HANDSHAKE-LOG-PRIVACY 2026-09-20 by Codex]
-                                                    // Do not reintroduce the peer endpoint or raw
-                                                    // typed error after the service has rejected a
-                                                    // v1/v2 handshake.
-                                                    log_handshake_rejection(
-                                                        &error,
-                                                        sessions.count(),
-                                                    );
                                                 }
                                             }
-                                        }
+                                        });
                                     }
                                     MessageType::Keepalive => {
                                         if len >= KEEPALIVE_PACKET_SIZE {
@@ -343,14 +388,54 @@ impl Server {
                                                 // optional Fact/AOF and record stores. The handler's
                                                 // typed gate rejects only messages whose own effect
                                                 // requires unavailable persistence.
-                                                Self::handle_memchain_message(
-                                                    msg, mempool.as_ref(), aof_writer.as_ref(),
-                                                    &storage, &vector_index, &memchain_config,
-                                                    &server_pubkey_hex, &session, &udp_reply,
-                                                    &crypto, &sessions, &chat_relay, &peer_store,
-                                                    &self_node_id, &node_identity,
-                                                    Some(control_http_client.as_ref()),
-                                                ).await;
+                                                // Offload off the UDP receive loop with bounded
+                                                // concurrency so multi-second peer HTTP relays or
+                                                // SQLite/AOF writes cannot stall VPN data packets.
+                                                let Ok(permit) =
+                                                    Arc::clone(&memchain_slots).try_acquire_owned()
+                                                else {
+                                                    warn!(
+                                                        max_concurrent = MAX_CONCURRENT_MEMCHAIN_TASKS,
+                                                        "[MEMCHAIN] Concurrency limit reached; dropping frame"
+                                                    );
+                                                    continue;
+                                                };
+                                                let mempool = mempool.clone();
+                                                let aof_writer = aof_writer.clone();
+                                                let storage = storage.clone();
+                                                let vector_index = vector_index.clone();
+                                                let memchain_config = memchain_config.clone();
+                                                let server_pubkey_hex = server_pubkey_hex.clone();
+                                                let udp_reply = Arc::clone(&udp_reply);
+                                                let sessions = Arc::clone(&sessions);
+                                                let chat_relay = chat_relay.clone();
+                                                let peer_store = Arc::clone(&peer_store);
+                                                let node_identity = node_identity.clone();
+                                                let control_http_client =
+                                                    Arc::clone(&control_http_client);
+                                                tokio::spawn(async move {
+                                                    let _permit = permit;
+                                                    let task_crypto = DefaultTransportCrypto::new();
+                                                    Self::handle_memchain_message(
+                                                        msg,
+                                                        mempool.as_ref(),
+                                                        aof_writer.as_ref(),
+                                                        &storage,
+                                                        &vector_index,
+                                                        &memchain_config,
+                                                        &server_pubkey_hex,
+                                                        &session,
+                                                        &udp_reply,
+                                                        &task_crypto,
+                                                        &sessions,
+                                                        &chat_relay,
+                                                        &peer_store,
+                                                        &self_node_id,
+                                                        &node_identity,
+                                                        Some(control_http_client.as_ref()),
+                                                    )
+                                                    .await;
+                                                });
                                             }
                                         }
                                     }
@@ -757,5 +842,169 @@ mod tests {
             close_timestamp,
             &signature,
         ));
+    }
+
+    #[tokio::test]
+    async fn slow_voucher_handshake_does_not_block_udp_data_plane() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, UdpSocket};
+
+        // Mock issuer that stalls every HTTP response for 2 seconds.
+        let issuer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer_addr = issuer.local_addr().unwrap();
+        let issuer_hit = Arc::new(tokio::sync::Notify::new());
+        let issuer_hit_server = Arc::clone(&issuer_hit);
+        let issuer_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = issuer.accept().await {
+                issuer_hit_server.notify_one();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 512];
+                    let _ = stream.read(&mut req_buf).await;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let body = r#"{"success":true,"keys":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let server_identity = IdentityKeyPair::generate();
+        let server = Server::new(ServerConfig::default(), server_identity.clone(), None);
+        let (ip_pool, sessions, routing) = server.init_services().unwrap();
+        let traffic = Arc::new(TrafficTracker::new());
+        let policy = Arc::new(NodePolicyRuntime::default());
+        let packet_handler = Arc::new(PacketHandler::new(
+            Arc::clone(&sessions),
+            Arc::clone(&routing),
+            Arc::clone(&traffic),
+            Arc::new(AtomicU64::new(0)),
+            Arc::clone(&policy),
+        ));
+        let handshake = Arc::new(HandshakeService::new(
+            server_identity.clone(),
+            ip_pool,
+            Arc::clone(&sessions),
+            Arc::clone(&routing),
+            Arc::new(DenyList::new()),
+            policy,
+        ));
+        let udp = Arc::new(UdpTransport::bind("127.0.0.1:0").await.unwrap());
+        let server_udp_addr = udp.local_addr().unwrap();
+        let voucher = Arc::new(VoucherVerifier::with_issuer_keys_url(format!(
+            "http://{issuer_addr}/keys"
+        )));
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+
+        // Admit one active session directly so we can send an encrypted ControlPing.
+        let active_client_id = IdentityKeyPair::generate();
+        let session_id = aeronyx_common::types::SessionId::generate();
+        let c2s_key = aeronyx_core::crypto::SessionKey::from_bytes([0x51; 32]);
+        let s2c_key = aeronyx_core::crypto::SessionKey::from_bytes([0x62; 32]);
+        sessions
+            .create_v2(
+                session_id.clone(),
+                active_client_id.public_key(),
+                aeronyx_core::crypto::kdf::SessionKeys {
+                    c2s: c2s_key.clone(),
+                    s2c: s2c_key.clone(),
+                },
+                Ipv4Addr::new(100, 64, 0, 55),
+                client_addr,
+            )
+            .unwrap();
+
+        let udp_task = server.spawn_udp_task(
+            Arc::clone(&udp),
+            #[cfg(target_os = "linux")]
+            None,
+            handshake,
+            packet_handler,
+            voucher,
+            sessions,
+            SessionEventSender::disabled(),
+            None,
+            None,
+            None,
+            None,
+            server.config.memchain.clone(),
+            hex::encode(server_identity.public_key_bytes()),
+            None,
+            routing,
+            Arc::new(PeerStore::new()),
+            Arc::new(reqwest::Client::new()),
+            traffic,
+        );
+
+        // Build a V2 ClientHello carrying an unknown-epoch AVCH voucher extension
+        // so the server hits the 2-second hanging issuer endpoint.
+        let mut slow_hello = vec![0u8; CLIENT_HELLO_SIZE];
+        slow_hello[0] = MessageType::ClientHello.as_byte();
+        slow_hello[1] = PROTOCOL_VERSION_V2;
+        let voucher_json = br#"{"token":"AA==","sig":"AA==","rand":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","epoch":"2099-01"}"#;
+        slow_hello.extend_from_slice(crate::voucher_verifier::VOUCHER_EXTENSION_MAGIC);
+        slow_hello.extend_from_slice(&(voucher_json.len() as u16).to_le_bytes());
+        slow_hello.extend_from_slice(voucher_json);
+
+        client_sock
+            .send_to(&slow_hello, server_udp_addr)
+            .await
+            .unwrap();
+        // Wait until the spawned handshake task actually hits the stalled HTTP issuer.
+        tokio::time::timeout(Duration::from_secs(2), issuer_hit.notified())
+            .await
+            .expect("slow voucher ClientHello should reach the mock issuer");
+
+        // While the voucher HTTP call is stalled for 2 seconds, send an encrypted
+        // ControlPing on the active session and verify ControlPong arrives promptly.
+        let crypto = DefaultTransportCrypto::new();
+        let ping_plain = [0x00u8, 0x01, 0xAB, 0xCD];
+        let mut encrypted = vec![0u8; ping_plain.len() + ENCRYPTION_OVERHEAD];
+        let enc_len = crypto
+            .encrypt(&c2s_key, 1, session_id.as_bytes(), &ping_plain, &mut encrypted)
+            .unwrap();
+        encrypted.truncate(enc_len);
+        let ping_pkt = aeronyx_core::protocol::DataPacket::new(*session_id.as_bytes(), 1, encrypted);
+        let ping_wire = aeronyx_core::protocol::codec::encode_data_packet(&ping_pkt).to_vec();
+
+        let started = Instant::now();
+        client_sock
+            .send_to(&ping_wire, server_udp_addr)
+            .await
+            .unwrap();
+
+        let mut pong_buf = [0u8; 256];
+        let (pong_len, _) = tokio::time::timeout(
+            Duration::from_millis(500),
+            client_sock.recv_from(&mut pong_buf),
+        )
+        .await
+        .expect("ControlPong must arrive promptly while a voucher HTTP refresh is stalled")
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "data plane stalled behind voucher HTTP refresh"
+        );
+        let pong_pkt =
+            aeronyx_core::protocol::codec::decode_data_packet(&pong_buf[..pong_len]).unwrap();
+        let mut pong_plain = vec![0u8; pong_pkt.encrypted_payload.len()];
+        let plain_len = crypto
+            .decrypt(
+                &s2c_key,
+                pong_pkt.counter,
+                &pong_pkt.session_id,
+                &pong_pkt.encrypted_payload,
+                &mut pong_plain,
+            )
+            .unwrap();
+        assert_eq!(&pong_plain[..plain_len], &[0x00, 0x02, 0xAB, 0xCD]);
+
+        let _ = server.shutdown_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), udp_task).await;
+        issuer_task.abort();
     }
 }

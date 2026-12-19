@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use blind_rsa_signatures::{MessageRandomizer, PublicKeySha384PSSRandomized, Signature};
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex as TokioMutex, RwLock};
 use tracing::{debug, info, warn};
 
 /// Magic marker after the fixed 138-byte ClientHello.
@@ -25,6 +25,10 @@ pub const VOUCHER_EXTENSION_MAGIC: &[u8; 4] = b"AVCH";
 const VOUCHER_EXTENSION_HEADER_SIZE: usize = 6;
 const VOUCHER_EXTENSION_MAX_SIZE: usize = 2048;
 const ISSUER_KEY_CACHE_TTL: Duration = Duration::from_secs(3600);
+/// Minimum interval between outbound issuer-key refresh attempts (including
+/// unknown-epoch misses and failed HTTP calls) so invalid/stale epochs or a
+/// slow issuer API cannot trigger repeated 5 s HTTP stalls.
+const ISSUER_KEY_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 const DEFAULT_ISSUER_KEYS_URL: &str = "https://api.aeronyx.network/api/voucher/issuer/keys/";
 
 #[derive(Debug, Clone, Deserialize)]
@@ -53,6 +57,7 @@ struct IssuerKeyWire {
 struct IssuerKeyCache {
     keys_by_epoch: HashMap<String, String>,
     fetched_at: Option<Instant>,
+    last_refresh_attempt: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -131,6 +136,10 @@ pub struct VoucherVerifier {
     issuer_keys_url: String,
     http: reqwest::Client,
     cache: Arc<RwLock<IssuerKeyCache>>,
+    /// Single-flight guard serializing issuer key HTTP refreshes so concurrent
+    /// ClientHellos share one outbound fetch instead of firing a thundering herd.
+    refresh_lock: Arc<TokioMutex<()>>,
+    refresh_cooldown: Duration,
     metrics: Arc<VoucherMetrics>,
 }
 
@@ -144,6 +153,14 @@ impl VoucherVerifier {
     /// Creates a verifier with an explicit issuer key discovery endpoint.
     #[must_use]
     pub fn with_issuer_keys_url(issuer_keys_url: String) -> Self {
+        Self::with_issuer_keys_url_and_cooldown(issuer_keys_url, ISSUER_KEY_REFRESH_COOLDOWN)
+    }
+
+    #[must_use]
+    fn with_issuer_keys_url_and_cooldown(
+        issuer_keys_url: String,
+        refresh_cooldown: Duration,
+    ) -> Self {
         let http = reqwest::Client::builder()
             .user_agent("AeroNyx-VPN-Verifier/0.1")
             .timeout(Duration::from_secs(5))
@@ -153,6 +170,8 @@ impl VoucherVerifier {
             issuer_keys_url,
             http,
             cache: Arc::new(RwLock::new(IssuerKeyCache::default())),
+            refresh_lock: Arc::new(TokioMutex::new(())),
+            refresh_cooldown,
             metrics: Arc::new(VoucherMetrics::default()),
         }
     }
@@ -266,9 +285,45 @@ impl VoucherVerifier {
                     return Some(pk.clone());
                 }
             }
+            if cache
+                .last_refresh_attempt
+                .map(|t| t.elapsed() < self.refresh_cooldown)
+                .unwrap_or(false)
+            {
+                return cache.keys_by_epoch.get(epoch).cloned();
+            }
         }
 
-        if let Err(e) = self.refresh_issuer_keys().await {
+        // Single-flight: only one task performs the HTTP refresh while peers
+        // wait on the mutex and immediately consume the refreshed cache/cooldown.
+        let _refresh_guard = self.refresh_lock.lock().await;
+        {
+            let cache = self.cache.read().await;
+            if cache
+                .fetched_at
+                .map(|t| t.elapsed() < ISSUER_KEY_CACHE_TTL)
+                .unwrap_or(false)
+            {
+                if let Some(pk) = cache.keys_by_epoch.get(epoch) {
+                    return Some(pk.clone());
+                }
+            }
+            if cache
+                .last_refresh_attempt
+                .map(|t| t.elapsed() < self.refresh_cooldown)
+                .unwrap_or(false)
+            {
+                return cache.keys_by_epoch.get(epoch).cloned();
+            }
+        }
+
+        let refresh_result = self.refresh_issuer_keys().await;
+        let now = Instant::now();
+        {
+            let mut cache = self.cache.write().await;
+            cache.last_refresh_attempt = Some(now);
+        }
+        if let Err(e) = refresh_result {
             warn!(error = %e, "[VOUCHER] issuer key refresh failed");
         }
 
@@ -406,4 +461,119 @@ fn parse_randomizer(s: &str) -> Result<MessageRandomizer, String> {
     let mut arr = [0_u8; 32];
     arr.copy_from_slice(&bytes);
     Ok(MessageRandomizer::new(arr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_issuer(
+        status: &'static str,
+        body: &'static str,
+        delay: Duration,
+    ) -> (String, Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf).await;
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}/keys"), hits, handle)
+    }
+
+    #[tokio::test]
+    async fn single_flight_and_cooldown_prevent_unknown_epoch_http_flood() {
+        let body = r#"{"success":true,"keys":[{"epoch":"2026-12","issuer_pk":"dGVzdA=="}]}"#;
+        let (url, hits, server) =
+            spawn_mock_issuer("200 OK", body, Duration::from_millis(80)).await;
+        let verifier = Arc::new(VoucherVerifier::with_issuer_keys_url_and_cooldown(
+            url,
+            Duration::from_secs(30),
+        ));
+
+        // 8 concurrent lookups for an unknown epoch must coalesce into 1 HTTP fetch.
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let v = Arc::clone(&verifier);
+            tasks.push(tokio::spawn(async move {
+                v.issuer_pk_for_epoch("9999-99").await
+            }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), None);
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Subsequent unknown-epoch misses inside the cooldown window must not hit HTTP.
+        for _ in 0..5 {
+            assert_eq!(verifier.issuer_pk_for_epoch("9999-99").await, None);
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Known epoch cached by the single-flight fetch still resolves immediately.
+        assert_eq!(
+            verifier.issuer_pk_for_epoch("2026-12").await.as_deref(),
+            Some("dGVzdA==")
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_cached_key_survives_failed_refresh_with_cooldown() {
+        let (url, hits, server) = spawn_mock_issuer(
+            "503 Service Unavailable",
+            r#"{"success":false}"#,
+            Duration::ZERO,
+        )
+        .await;
+        let verifier = VoucherVerifier::with_issuer_keys_url_and_cooldown(
+            url,
+            Duration::from_secs(30),
+        );
+        {
+            let mut cache = verifier.cache.write().await;
+            cache
+                .keys_by_epoch
+                .insert("2026-12".to_string(), "cached_pk".to_string());
+            cache.fetched_at = Some(Instant::now() - Duration::from_secs(7200));
+        }
+
+        // First lookup after TTL expiry attempts 1 refresh, fails, and falls back to cached key.
+        assert_eq!(
+            verifier.issuer_pk_for_epoch("2026-12").await.as_deref(),
+            Some("cached_pk")
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Second lookup inside cooldown returns cached key without hitting failing endpoint.
+        assert_eq!(
+            verifier.issuer_pk_for_epoch("2026-12").await.as_deref(),
+            Some("cached_pk")
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
+    }
 }

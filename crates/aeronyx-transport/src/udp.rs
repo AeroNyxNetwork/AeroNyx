@@ -44,6 +44,12 @@ use tracing::{debug, info, trace};
 use crate::error::{Result, TransportError};
 use crate::traits::{PacketSource, Transport};
 
+/// Requested kernel UDP socket receive/send buffer size (4 MiB).
+/// Absorbs brief traffic bursts without overflowing Linux's ~212 KiB default.
+/// The kernel may clamp this to `net.core.rmem_max` / `wmem_max`; setting is
+/// best-effort and non-fatal.
+const UDP_SOCKET_BUFFER_SIZE: usize = 4 * 1024 * 1024;
+
 // ============================================
 // UdpTransport
 // ============================================
@@ -166,6 +172,23 @@ impl UdpTransport {
             .set_nonblocking(true)
             .map_err(|e| TransportError::io("setting non-blocking", e))?;
 
+        if let Err(e) = socket.set_recv_buffer_size(UDP_SOCKET_BUFFER_SIZE) {
+            debug!(
+                error = %e,
+                requested = UDP_SOCKET_BUFFER_SIZE,
+                "Failed to raise UDP SO_RCVBUF; keeping OS default"
+            );
+        }
+        if let Err(e) = socket.set_send_buffer_size(UDP_SOCKET_BUFFER_SIZE) {
+            debug!(
+                error = %e,
+                requested = UDP_SOCKET_BUFFER_SIZE,
+                "Failed to raise UDP SO_SNDBUF; keeping OS default"
+            );
+        }
+        let actual_rcvbuf = socket.recv_buffer_size().ok();
+        let actual_sndbuf = socket.send_buffer_size().ok();
+
         // Bind to address
         socket.bind(&addr.into()).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AddrInUse {
@@ -184,7 +207,12 @@ impl UdpTransport {
             .local_addr()
             .map_err(|e| TransportError::io("getting local address", e))?;
 
-        info!("UDP transport bound to {}", local_addr);
+        info!(
+            rcvbuf = ?actual_rcvbuf,
+            sndbuf = ?actual_sndbuf,
+            "UDP transport bound to {}",
+            local_addr
+        );
 
         Ok(Self {
             socket: tokio_socket,
