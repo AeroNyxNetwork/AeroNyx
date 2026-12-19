@@ -1457,6 +1457,28 @@ impl SessionManager {
         self.sessions.len()
     }
 
+    /// Returns the projected active session count after accounting for any
+    /// same-identity session(s) that `admit_authenticated` would evict.
+    #[must_use]
+    pub(crate) fn projected_count_for_identity(
+        &self,
+        identity: &[u8; 32],
+        max_sessions_per_identity: usize,
+    ) -> usize {
+        if max_sessions_per_identity == 0 {
+            return self.sessions.len();
+        }
+        let same_identity_count = self
+            .sessions
+            .iter()
+            .filter(|entry| entry.value().client_public_key.to_bytes() == *identity)
+            .count();
+        let evict_count = same_identity_count
+            .saturating_add(1)
+            .saturating_sub(max_sessions_per_identity);
+        self.sessions.len().saturating_sub(evict_count)
+    }
+
     /// Returns true if there are no active sessions.
     #[must_use]
     pub fn is_empty(&self) -> bool {

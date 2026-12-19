@@ -860,6 +860,7 @@ impl Server {
     pub(super) async fn init_management_reporter(
         &self,
         sessions: &Arc<SessionManager>,
+        routing: Arc<RoutingService>,
         ip_pool: Arc<IpPoolService>,
         udp: Arc<UdpTransport>,
         traffic_tracker: Arc<TrafficTracker>,
@@ -900,6 +901,7 @@ impl Server {
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_BUFFER);
         let cmd_handler = CommandHandler::new(cmd_rx, Arc::clone(&mgmt_client))
             .with_session_control(Arc::clone(sessions), session_event_sender.clone())
+            .with_routing(Arc::clone(&routing))
             .with_deny_list(Arc::clone(&deny_list))
             .with_node_policy(Arc::clone(&node_policy))
             // [CHAT-RELAY-BACKUP-COMMAND 2026-08-16 by Codex] The signed CMS
@@ -1194,6 +1196,7 @@ impl Server {
         let mut heartbeat = HeartbeatReporter::new(Arc::clone(&mgmt_client), public_ip)
             .with_command_sender(cmd_tx)
             .with_sessions(Arc::clone(sessions))
+            .with_routing(Arc::clone(&routing))
             .with_traffic_tracker(Arc::clone(&traffic_tracker))
             .with_udp(Arc::clone(&udp))
             .with_deny_list(Arc::clone(&deny_list))

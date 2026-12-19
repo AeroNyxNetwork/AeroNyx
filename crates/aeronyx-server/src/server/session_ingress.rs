@@ -344,7 +344,7 @@ impl Server {
                 relay.wallet_routes.announce(
                     &authenticated_sender,
                     session.id.clone(),
-                    session.client_endpoint,
+                    session.endpoint(),
                 );
                 let receiver = envelope.receiver;
                 let target_routes = relay.wallet_routes.lookup(&receiver);
@@ -761,7 +761,7 @@ impl Server {
                 if !relay.wallet_routes.announce(
                     &wallet_pubkey,
                     session.id.clone(),
-                    session.client_endpoint,
+                    session.endpoint(),
                 ) {
                     warn!(
                         reason = "session_wallet_limit",
@@ -833,7 +833,7 @@ impl Server {
                 relay.wallet_routes.announce(
                     &wallet_pubkey,
                     session.id.clone(),
-                    session.client_endpoint,
+                    session.endpoint(),
                 );
                 debug!("[CHAT_RELAY] WalletPresence route refreshed");
             }

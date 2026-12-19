@@ -210,7 +210,7 @@ impl HandshakeService {
         self.validate_candidate(client_hello)?;
 
         // ── Step 2: Allocate virtual IP ───────────────────────────────────
-        let virtual_ip = self.ip_pool.allocate().map_err(|e| {
+        let virtual_ip = self.allocate_virtual_ip().map_err(|e| {
             warn!("IP allocation failed: {}", e);
             e
         })?;
@@ -280,13 +280,36 @@ impl HandshakeService {
         })
     }
 
+    /// Allocates a virtual IP, reclaiming matured cooldown addresses on demand
+    /// before failing with `IpPoolExhausted`.
+    fn allocate_virtual_ip(&self) -> Result<std::net::Ipv4Addr> {
+        match self.ip_pool.allocate() {
+            Ok(ip) => Ok(ip),
+            Err(ServerError::IpPoolExhausted) => {
+                let reclaimed = self.sessions.drain_cooldown_pool();
+                if reclaimed.is_empty() {
+                    return Err(ServerError::IpPoolExhausted);
+                }
+                for ip in reclaimed {
+                    self.ip_pool.release(ip);
+                }
+                self.ip_pool.allocate()
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Shared, coarse admission gate used before signature work and again
     /// under `admission_lock` immediately before resource mutation.
     fn validate_candidate(&self, client_hello: &ClientHello) -> Result<()> {
         // [PROTOCOL-V2-ADMISSION-HOTFIX 2026-09-13 by Codex] Version dispatch
         // must not bypass operator policy or membership denial. Keeping this
         // helper common also preserves v0x01 behavior during mixed rollout.
-        if let Err(reason) = self.policy.validate_new_session(self.sessions.count()) {
+        let projected_sessions = self.sessions.projected_count_for_identity(
+            &client_hello.client_public_key,
+            MAX_AUTHENTICATED_SESSIONS_PER_IDENTITY,
+        );
+        if let Err(reason) = self.policy.validate_new_session(projected_sessions) {
             warn!(reason = reason, "[NODE_POLICY] Handshake rejected");
             return Err(ServerError::node_policy_rejected(reason));
         }
@@ -328,7 +351,7 @@ impl HandshakeService {
             })?;
         let _admission_guard = self.admission_lock.lock();
         self.validate_candidate(client_hello)?;
-        let virtual_ip = self.ip_pool.allocate().map_err(|e| {
+        let virtual_ip = self.allocate_virtual_ip().map_err(|e| {
             warn!(
                 event = "handshake_v2_rejected",
                 reason = "ip_capacity",

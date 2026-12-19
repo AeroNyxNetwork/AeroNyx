@@ -135,7 +135,23 @@ impl Server {
                                 if shutdown.load(Ordering::SeqCst) { break; }
                                 let data = &buf[..len];
 
-                                match ProtocolCodec::classify_datagram(data) {
+                                let msg_type = match ProtocolCodec::classify_datagram(data) {
+                                    // A 138-byte DataPacket whose session_id starts with 0x01
+                                    // collides with CLIENT_HELLO_SIZE. Prefer an active session
+                                    // match so existing tunnels never blackhole 98-byte payloads.
+                                    MessageType::ClientHello
+                                        if data.len()
+                                            >= aeronyx_core::protocol::messages::DATA_PACKET_HEADER_SIZE
+                                                + ENCRYPTION_OVERHEAD
+                                            && SessionId::from_bytes(&data[..16]).is_some_and(
+                                                |sid| sessions.get(&sid).is_some(),
+                                            ) =>
+                                    {
+                                        MessageType::Data
+                                    }
+                                    other => other,
+                                };
+                                match msg_type {
                                     MessageType::ClientHello => {
                                         if !client_hello_wire_version_is_supported(data) {
                                             continue;

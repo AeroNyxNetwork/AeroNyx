@@ -148,10 +148,11 @@ impl SessionId {
             // [2026-09-12] Data packets start with the session id and carry
             // no type byte. A first byte equal to a control message type
             // (0x01 hello, 0x02 server hello, 0x04 keepalive, 0x05/0x06
-            // legacy disconnect/error) used to get the packet misrouted by a
-            // first-byte demux. The codec now classifies by length, but no
-            // session id needs to look like a control frame either.
-            if !matches!(id[0], 0x01 | 0x02 | 0x04 | 0x05 | 0x06) {
+            // legacy disconnect/error, 0xFF reset) used to get the packet
+            // misrouted by a first-byte demux. The codec now classifies by
+            // length, and server ingress also disambiguates active sessions,
+            // but no new session id needs to look like a control frame either.
+            if !matches!(id[0], 0x01 | 0x02 | 0x04 | 0x05 | 0x06 | 0xFF) {
                 return Self(id);
             }
         }

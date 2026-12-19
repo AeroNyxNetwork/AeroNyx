@@ -48,7 +48,7 @@ use super::client::{ManagementClient, MemChainHeartbeatStatus, TrafficDelta, Use
 use super::models::{Command, SessionEventReport, SessionEventType};
 use crate::services::deny_list::{DenyList, DenyReason};
 use crate::services::traffic_tracker::TrafficTracker;
-use crate::services::{NodePolicyRuntime, NodePolicySnapshot, SessionManager};
+use crate::services::{NodePolicyRuntime, NodePolicySnapshot, RoutingService, SessionManager};
 use aeronyx_transport::traits::Transport;
 
 // ============================================
@@ -287,6 +287,7 @@ pub struct HeartbeatReporter {
 
     // v1.0.0-Membership
     sessions: Option<Arc<SessionManager>>,
+    routing: Option<Arc<RoutingService>>,
     traffic: Option<Arc<TrafficTracker>>,
     udp: Option<Arc<aeronyx_transport::UdpTransport>>,
     /// v1.0.0-Membership: deny list for writing disconnection decisions.
@@ -313,6 +314,7 @@ impl HeartbeatReporter {
             discovery_status_fn: None,
             chat_relay_status_fn: None,
             sessions: None,
+            routing: None,
             traffic: None,
             udp: None,
             deny_list: None,
@@ -354,6 +356,11 @@ impl HeartbeatReporter {
 
     pub fn with_sessions(mut self, sessions: Arc<SessionManager>) -> Self {
         self.sessions = Some(sessions);
+        self
+    }
+
+    pub fn with_routing(mut self, routing: Arc<RoutingService>) -> Self {
+        self.routing = Some(routing);
         self
     }
 
@@ -739,8 +746,16 @@ impl HeartbeatReporter {
             // which will be rejected by the deny list check.
             let _ = udp.send(&[0xFFu8], &sess.endpoint()).await;
 
-            // Remove session — cleans up routing + wallet_index + cooldown.
-            sessions.remove(&sess.id);
+            // Terminate atomically with cooldown so the virtual IP is returned
+            // to the pool and stale routes are removed.
+            if let Some(termination) = sessions.terminate_with_cooldown(&sess.id) {
+                if let Some(ref routing) = self.routing {
+                    routing.remove_route_for_session(
+                        termination.virtual_ip,
+                        &termination.session_id,
+                    );
+                }
+            }
         }
 
         if !to_disconnect.is_empty() {

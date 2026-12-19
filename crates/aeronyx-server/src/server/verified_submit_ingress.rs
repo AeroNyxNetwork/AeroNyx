@@ -209,7 +209,7 @@ impl Server {
             relay.wallet_routes.announce(
                 &request.envelope.sender,
                 session.id.clone(),
-                session.client_endpoint,
+                session.endpoint(),
             );
             let onion_outcome = Self::relay_authenticated_chat_over_onion_paths(
                 chat_peer_client,

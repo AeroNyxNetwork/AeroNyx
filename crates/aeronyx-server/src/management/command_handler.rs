@@ -79,7 +79,9 @@ use super::client::ManagementClient;
 use super::models::{Command, CommandExecutionStatus, CommandStatusReport};
 use super::reporter::{SessionEventSender, SessionQuality};
 use crate::isolated_child_command;
-use crate::services::{ChatRelayService, DenyList, DenyReason, NodePolicyRuntime, SessionManager};
+use crate::services::{
+    ChatRelayService, DenyList, DenyReason, NodePolicyRuntime, RoutingService, SessionManager,
+};
 use aeronyx_common::types::SessionId;
 
 // ============================================
@@ -165,6 +167,9 @@ pub struct CommandHandler {
     /// VPN session manager used by nodeboard operations commands.
     sessions: Option<Arc<SessionManager>>,
 
+    /// Routing table cleaned atomically alongside session termination.
+    routing: Option<Arc<RoutingService>>,
+
     /// Session event sender used to notify CMS after control-plane kicks.
     session_events: SessionEventSender,
 
@@ -201,6 +206,7 @@ impl CommandHandler {
             command_rx,
             client,
             sessions: None,
+            routing: None,
             session_events: SessionEventSender::disabled(),
             deny_list: None,
             node_policy: None,
@@ -217,6 +223,11 @@ impl CommandHandler {
     ) -> Self {
         self.sessions = Some(sessions);
         self.session_events = session_events;
+        self
+    }
+
+    pub fn with_routing(mut self, routing: Arc<RoutingService>) -> Self {
+        self.routing = Some(routing);
         self
     }
 
@@ -519,7 +530,31 @@ impl CommandHandler {
         .await;
     }
 
-    /// Handles `kick_session` command.
+    /// Atomically terminates a session with IP cooldown and cleans external
+    /// routing / relay state, matching the data-plane termination contract.
+    fn terminate_session(
+        &self,
+        sessions: &SessionManager,
+        session_id: &SessionId,
+    ) -> Option<crate::services::session::SessionTermination> {
+        let termination = sessions.terminate_with_cooldown(session_id)?;
+        if let Some(ref routing) = self.routing {
+            routing.remove_route_for_session(termination.virtual_ip, &termination.session_id);
+        }
+        if let Some(ref relay) = self.chat_relay {
+            relay.wallet_routes.remove_session(&termination.session_id);
+        }
+        let quality = session_quality_from_stats(&termination.stats);
+        self.session_events.session_ended(
+            &termination.session_id.to_string(),
+            Some(termination.wallet_hex.clone()),
+            Some(termination.virtual_ip.to_string()),
+            termination.stats.bytes_rx,
+            termination.stats.bytes_tx,
+            quality,
+        );
+        Some(termination)
+    }
     ///
     /// This is a bounded control-plane operation: the CMS passes exactly one
     /// base64 `session_id`; the node removes that in-memory VPN session and
@@ -584,7 +619,7 @@ impl CommandHandler {
             }
         };
 
-        let Some(session) = sessions.remove(&session_id) else {
+        let Some(termination) = self.terminate_session(sessions, &session_id) else {
             self.report_status_for_agent_type(
                 "vpn",
                 &command.id,
@@ -596,17 +631,6 @@ impl CommandHandler {
             return;
         };
 
-        let stats = session.stats_snapshot();
-        let quality = session_quality_from_stats(&stats);
-        self.session_events.session_ended(
-            session_id_raw,
-            Some(session.wallet_hex.clone()),
-            Some(session.virtual_ip.to_string()),
-            stats.bytes_rx,
-            stats.bytes_tx,
-            quality,
-        );
-
         self.report_status_for_agent_type(
             "vpn",
             &command.id,
@@ -614,7 +638,10 @@ impl CommandHandler {
             100,
             &format!(
                 "VPN session kicked: session_id={}, virtual_ip={}, bytes_in={}, bytes_out={}",
-                session_id_raw, session.virtual_ip, stats.bytes_rx, stats.bytes_tx
+                session_id_raw,
+                termination.virtual_ip,
+                termination.stats.bytes_rx,
+                termination.stats.bytes_tx
             ),
         )
         .await;
@@ -976,19 +1003,20 @@ impl CommandHandler {
 
         let mut disconnected = 0usize;
         if let Some(ref sessions) = self.sessions {
-            let active = sessions.get_all_by_wallet(&wallet_bytes);
-            for session in active {
-                if let Some(removed) = sessions.remove(&session.id) {
-                    let stats = removed.stats_snapshot();
-                    let quality = session_quality_from_stats(&stats);
-                    self.session_events.session_ended(
-                        &removed.id.to_string(),
-                        Some(removed.wallet_hex.clone()),
-                        Some(removed.virtual_ip.to_string()),
-                        stats.bytes_rx,
-                        stats.bytes_tx,
-                        quality,
-                    );
+            // Collect both wallet-index chat registrations AND VPN-only
+            // sessions whose transport identity matches the banned wallet.
+            let mut target_ids: HashSet<SessionId> = sessions
+                .get_all_by_wallet(&wallet_bytes)
+                .into_iter()
+                .map(|s| s.id.clone())
+                .collect();
+            for session in sessions.all_sessions() {
+                if session.client_public_key.to_bytes() == wallet_bytes {
+                    target_ids.insert(session.id.clone());
+                }
+            }
+            for session_id in target_ids {
+                if self.terminate_session(sessions, &session_id).is_some() {
                     disconnected += 1;
                 }
             }

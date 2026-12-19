@@ -1619,6 +1619,7 @@ impl Server {
         } = self
             .init_management_reporter(
                 &plane.sessions,
+                Arc::clone(&plane.routing),
                 Arc::clone(&plane.ip_pool),
                 Arc::clone(&plane.udp),
                 Arc::clone(&plane.traffic_tracker),
